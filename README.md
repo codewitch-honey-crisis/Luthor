@@ -10,7 +10,7 @@ For C# projects there is also **Luthor.Generator**, a NuGet package that builds 
 - Direct-to-DFA conversion (no intermediate NFA)
 - Partial lazy quantifier support (`??`, `*?`, `+?`) - all expressions are accepted but due to limitations of DFA traversal some complicated lazy matches may end up partly or entirely greedy.
 - Unicode support (UTF-8, UTF-16, UTF-32)
-- Compact array output suitable for embedded systems
+- Compact array output suitable for embedded systems: relative jumps and variable-size states keep simple tables within `int8_t`
 - Language-agnostic - use the arrays in C, C++, Rust, etc.
 - C# source generator - declare rules as attributes and get a ready-to-use lexer class, with no build step to run by hand
 
@@ -57,7 +57,7 @@ luthor mylexer.lex
 
 ```
 luthor <rules-file|pattern> [--encoding <encoding>] [--no-error] [--unicode] [--output <output-file>]
-       [--template <template-file>] [--graph <graph-file>] [--vertical] [--dpi <dpi>]
+       [--template <template-file>] [--graph <graph-file>] [--vertical] [--dpi <dpi>] [--legacy]
 ```
 
 | Option | Meaning |
@@ -70,6 +70,7 @@ luthor <rules-file|pattern> [--encoding <encoding>] [--no-error] [--unicode] [--
 | `-g`, `--graph <graph-file>` | Also write a DFA graph; the extension picks the format (`.dot`, `.png`, `.svg`, ...). Needs Graphviz on the PATH for anything but `.dot` |
 | `-v`, `--vertical` | Lay the graph out top to bottom |
 | `-d`, `--dpi <dpi>` | Graph resolution (default 300) |
+| `-l`, `--legacy` | Write the table in the [legacy format](#legacy-format) of Luthor 6 and earlier |
 
 `luthor.py` takes the same options: `python luthor.py mylexer.lex --unicode`.
 
@@ -101,8 +102,8 @@ With `luthor ident.lex -n -t c.tpl -o ident.h`, where `ident.lex` holds the sing
 
 /* generated from ident */
 static const int8_t ident_dfa[] = {
-10, -1, -1, -1, 3, 65, 90, 14, 95, 95, 14, 97, 122, 14, 0, -1, 
--1, 4, 48, 57, 14, 65, 90, 14, 95, 95, 14, 97, 122, 14
+10, 56, 65, 90, 9, -96, 9, 97, 122, 9, 73, 0, 48, 57, 0, 65, 
+90, 0, -96, 0, 97, 122, 0
 };
 ```
 
@@ -355,7 +356,9 @@ Under `i`, a bracket list is folded before it is negated, so `(?i)[^a]` matches 
 
 ### Array Format
 
-A compiled lexer is a single flat `int[]`. States are stored back to back, and every reference to a state is simply its index in the array, so the array can be embedded as-is: no decoding, no pointers, no fix-ups. `-1` always means "none".
+A compiled lexer is a single flat `int[]`. States are stored back to back, and every reference to a state is a jump relative to the state it leaves from, so the array can be embedded as-is: no decoding step, no pointers, no fix-ups. The format is built to keep the numbers small: a typical ASCII keyword or route table built with `--no-error` fits in `int8_t`.
+
+This is the format Luthor 7 and later write by default. The format of Luthor 6 and earlier is still available with `--legacy`; see [Legacy format](#legacy-format).
 
 #### Header
 
@@ -366,17 +369,26 @@ A compiled lexer is a single flat `int[]`. States are stored back to back, and e
 
 #### State record
 
-Each state is `4 + 3n` ints:
+A state that starts at index `s` is a header element, then only the fields its flags say are there, then its ranges:
 
-| Offset | Field | Meaning |
+| Element | Present | Meaning |
 |---|---|---|
-| `+0` | `accept` | Accept id (the rule's line number, starting at 0) if the state accepts, else `-1` |
-| `+1` | `bol` | State reached through a `^` anchor, or `-1` |
-| `+2` | `eol` | State reached through a `$` anchor, or `-1` |
-| `+3` | `n` | Number of transition ranges |
-| `+4`… | `min, max, target` | `n` triples. Code units `min` through `max` (inclusive) go to the state at index `target` |
+| `h` | always | Header. If `h >= 0`, the state has `h >> 4` ranges (0 to 7). If `h < 0`, the range count is the next element. Either way, `h & 15` holds the flags below |
+| `n` | `h < 0` | Number of ranges, for states with more than 7 |
+| `accept` | flag 1 | Accept id (the rule's line number, starting at 0). Without flag 1 the state doesn't accept |
+| `bol` | flag 2 | The state reached through a `^` anchor, as a jump: it starts at `s + bol` |
+| `eol` | flag 4 | The state reached through a `$` anchor, as a jump: it starts at `s + eol` |
+| ranges | always | `n` ranges, each `min, max, jump`: code units `min` through `max` (inclusive) go to the state at `s + jump` |
 
-The ranges of a state are sorted by `min` and never overlap, so a matcher can stop scanning as soon as a range starts above the current code unit, or binary-search states with many ranges. When two rules match the same text, the lower accept id wins; that is decided when the table is built, so the matcher never has to.
+Flag 8 marks a state whose ranges may be compact: a range of a single code unit `c` can then be written as two elements, `-(c + 1), jump`, instead of `c, c, jump`. Code units are never negative, so a negative `min` always means a single unit. Luthor only sets flag 8 on states with at most 8 ranges, so a matcher that binary-searches states with many ranges can count on them having fixed 3-element ranges.
+
+Jumps are relative to the start of the state they leave from, so a state that loops back to itself has a jump of 0, and a jump can be negative.
+
+The ranges of a state are sorted by `min` and never overlap, so a matcher can stop scanning as soon as a range starts above the current code unit. When two rules match the same text, the lower accept id wins; that is decided when the table is built, so the matcher never has to.
+
+#### Element width
+
+`luthor` reports the smallest signed integer width that holds every element (`%WIDTH%` in [templates](#templates)). Code units decide it as much as jumps do: anything above 127 needs 16 bits. That includes the bytes 128–255 the error rule covers in UTF-8 and single-byte tables, so tables meant to fit in 8 bits are usually built with `--no-error` from ASCII rules. Values above 32767, such as UTF-16 code units of `0x8000` and up or UTF-32 codepoints past `U+7FFF`, need 32 bits.
 
 #### Code units and encodings
 
@@ -393,23 +405,23 @@ Multi-unit characters are handled by extra intermediate states inside the table,
 
 #### Example walkthrough
 
-`[A-Za-z_][A-Za-z0-9_]*` in UTF-8:
+`[A-Za-z_][A-Za-z0-9_]*` in UTF-8, without the error rule:
 
 ```
-index  0: 10                                   newline is 10
-index  1: -1, -1, -1, 3,                       state 1 (start): not accepting, no anchors, 3 ranges
-          65, 90, 14,                            'A'-'Z' -> state 14
-          95, 95, 14,                            '_'     -> state 14
-          97, 122, 14                            'a'-'z' -> state 14
-index 14:  0, -1, -1, 4,                       state 14: accepts id 0, no anchors, 4 ranges
-          48, 57, 14,                            '0'-'9' -> state 14
-          65, 90, 14,                            'A'-'Z' -> state 14
-          95, 95, 14,                            '_'     -> state 14
-          97, 122, 14                            'a'-'z' -> state 14
+index  0: 10                                  newline is 10
+index  1: 56,                                 state 1 (start): 56 = 3 << 4 | 8: 3 ranges, compact
+          65, 90, 9,                            'A'-'Z' -> 1 + 9 = state 10
+          -96, 9,                               '_' (-(95 + 1)) -> state 10
+          97, 122, 9                            'a'-'z' -> state 10
+index 10: 73, 0,                              state 10: 73 = 4 << 4 | 8 | 1: 4 ranges, compact, accepts id 0
+          48, 57, 0,                            '0'-'9' -> state 10 (itself)
+          65, 90, 0,                            'A'-'Z' -> state 10
+          -96, 0,                               '_'     -> state 10
+          97, 122, 0                            'a'-'z' -> state 10
 ```
 ![identifier graph](identifier.jpg)
 
-Matching `foo_1 bar`: start at state 1; `f` moves to state 14 (accepting, so remember "id 0, length 1"); `o`, `o`, `_` and `1` stay in state 14, each time remembering the longer match; the space matches no range, so matching stops. The result is the last remembered match: id 0, length 5.
+All 23 elements fit in `int8_t`. Matching `foo_1 bar`: start at state 1; `f` moves to state 10 (accepting, so remember "id 0, length 1"); `o`, `o`, `_` and `1` stay in state 10, each time remembering the longer match; the space matches no range, so matching stops. The result is the last remembered match: id 0, length 5.
 
 #### Anchors
 
@@ -417,10 +429,10 @@ Matching `foo_1 bar`: start at state 1; `f` moves to state 14 (accepting, so rem
 
 ```
 index  0: 10
-index  1: -1,  5, -1, 0          start: only reachable through ^, so bol -> 5 and no ranges
-index  5: -1, -1, -1, 1,  35, 35, 12            '#' -> 12
-index 12: -1, -1, 19, 1,  97, 122, 12           'a'-'z' -> 12; at a line end, eol -> 19
-index 19:  0, -1, -1, 1,  97, 122, 12           accepts id 0; 'a'-'z' -> 12
+index  1: 2, 2,                   start: flag 2, no ranges; only reachable through ^, so bol -> 1 + 2 = 3
+index  3: 24, -36, 3,             1 range, compact: '#' -> 3 + 3 = 6
+index  6: 20, 5, 97, 122, 0,      1 range, flag 4: at a line end, eol -> 6 + 5 = 11; 'a'-'z' -> 6
+index 11: 17, 0, 97, 122, -5      1 range, accepts id 0; 'a'-'z' -> 11 - 5 = 6
 ```
 ![directive graph](directive.jpg)
 
@@ -430,15 +442,15 @@ Before each step the matcher:
 2. then takes `eol` if the next unit is the newline (`dfa[0]`) or there is no more input;
 3. then checks `accept`.
 
-Taking an anchor edge keeps every other possibility alive. That is why state 19 still has the `a`-`z` range: a state reached through `$` can go on consuming input for rules that don't end there. A lexer has to tell the matcher whether each token starts at the beginning of a line. The examples below take this as `at_line_start`.
+Taking an anchor edge keeps every other possibility alive. That is why state 11 still has the `a`-`z` range: a state reached through `$` can go on consuming input for rules that don't end there. A lexer has to tell the matcher whether each token starts at the beginning of a line. The examples below take this as `at_line_start`.
 
 #### Lazy quantifiers
 
-Lazy matching is resolved entirely when the table is built. There is nothing for the matcher to do. Compare `a.*b` and `a.*?b` (UTF-32):
+Lazy matching is resolved entirely when the table is built. There is nothing for the matcher to do. Compare `a.*b` and `a.*?b` (UTF-32, without the error rule):
 
 ```
-a.*b    ... index 24:  0, -1, -1, 4,  0, 9, 8,  11, 97, 8,  98, 98, 24,  99, 1114111, 8
-a.*?b   ... index 24:  0, -1, -1, 0
+a.*b    ... index 16:  73, 0,  0, 9, -12,  11, 97, -12,  -99, 0,  99, 1114111, -12
+a.*?b   ... index 16:  1, 0
 ```
 
 The tables are identical except for the accepting state. In the lazy table it has no ranges left, so the match ends at the first `b` instead of the last one.
@@ -448,17 +460,28 @@ The tables are identical except for the accepting state. In the lazy table it ha
 Every traversal follows the same steps:
 
 1. Start at `state = 1`, with `accept = -1`.
-2. Take the `bol` and `eol` edges as described above.
-3. If `dfa[state] != -1`, remember it and the current length.
+2. Read the state's header, and take the `bol` and `eol` edges as described above, reading the header of each state an edge leads to.
+3. If the state accepts, remember its accept id and the current length.
 4. Find the range containing the next code unit. If there is none, or the input is exhausted, stop.
-5. Move to its `target` and repeat from step 2.
+5. Move to `state + jump` and repeat from step 2.
 
 The result is the last remembered accept id and length. A length of 0 means nothing matched. Tables built with the error rule (below) never return that except at the end of input.
 
-**C** (UTF-8 or single-byte tables)
+**C** (UTF-8 or single-byte tables; use `int8_t` or `int16_t` for `dfa` to match the table's width)
 
 ```c
 #include <stddef.h>
+
+/* Decodes the header of the state at offset s. Returns the offset of its first range. */
+static int luthor_header(const int *dfa, int s, int *count, int *accept, int *bol, int *eol)
+{
+    int h = dfa[s], p = s + 1;
+    *count = h >= 0 ? h >> 4 : dfa[p++];        /* h < 0: the range count follows */
+    *accept = (h & 1) ? dfa[p++] : -1;
+    *bol = (h & 2) ? s + dfa[p++] : -1;
+    *eol = (h & 4) ? s + dfa[p++] : -1;
+    return p;
+}
 
 /* Longest match at the start of s[0..n). Returns the accept id, or -1 if nothing matched.
    *len receives the match length in code units. at_line_start: 1 if s[0] begins a line. */
@@ -468,14 +491,21 @@ int luthor_match(const int *dfa, const unsigned char *s, size_t n, int at_line_s
     size_t i = 0;
     *len = 0;
     for (;;) {
-        if (bol && dfa[state + 1] != -1) state = dfa[state + 1];                        /* ^ */
-        if ((i == n || s[i] == dfa[0]) && dfa[state + 2] != -1) state = dfa[state + 2];  /* $ */
-        if (dfa[state] != -1) { accept = dfa[state]; *len = i; }
+        int count, acc, to_bol, to_eol, r = luthor_header(dfa, state, &count, &acc, &to_bol, &to_eol);
+        if (bol && to_bol != -1)                                                      /* ^ */
+            r = luthor_header(dfa, state = to_bol, &count, &acc, &to_bol, &to_eol);
+        if ((i == n || s[i] == dfa[0]) && to_eol != -1)                               /* $ */
+            r = luthor_header(dfa, state = to_eol, &count, &acc, &to_bol, &to_eol);
+        if (acc != -1) { accept = acc; *len = i; }
         if (i == n) break;
         int c = s[i], next = -1;
-        const int *r = dfa + state + 4;
-        for (int k = 0; k < dfa[state + 3] && c >= r[0]; k++, r += 3)
-            if (c <= r[1]) { next = r[2]; break; }
+        for (int k = 0; k < count; k++) {
+            int lo = dfa[r++], hi;
+            if (lo < 0) { lo = -lo - 1; hi = lo; } else hi = dfa[r++];   /* a single code unit */
+            if (c < lo) break;
+            if (c <= hi) { next = state + dfa[r]; break; }
+            r++;
+        }
         if (next == -1) break;
         state = next;
         bol = (c == dfa[0]);
@@ -490,6 +520,17 @@ int luthor_match(const int *dfa, const unsigned char *s, size_t n, int at_line_s
 ```csharp
 internal static class LuthorDfa
 {
+    // Decodes the header of the state at s. Returns the offset of its first range.
+    static int Header(int[] dfa, int s, out int count, out int accept, out int bol, out int eol)
+    {
+        int h = dfa[s], p = s + 1;
+        count = h >= 0 ? h >> 4 : dfa[p++];
+        accept = (h & 1) != 0 ? dfa[p++] : -1;
+        bol = (h & 2) != 0 ? s + dfa[p++] : -1;
+        eol = (h & 4) != 0 ? s + dfa[p++] : -1;
+        return p;
+    }
+
     // Longest match at text[pos..]. Returns (accept id or -1, length in code units).
     // This version reads UTF-16 chars; for a UTF-8 table use ReadOnlySpan<byte> instead.
     internal static (int Accept, int Length) Match(int[] dfa, ReadOnlySpan<char> text, int pos = 0, bool atLineStart = true)
@@ -498,13 +539,22 @@ internal static class LuthorDfa
         bool bol = atLineStart;
         while (true)
         {
-            if (bol && dfa[state + 1] != -1) state = dfa[state + 1];                                    // ^
-            if ((i == text.Length || text[i] == dfa[0]) && dfa[state + 2] != -1) state = dfa[state + 2]; // $
-            if (dfa[state] != -1) { accept = dfa[state]; length = i - pos; }
+            int r = Header(dfa, state, out int count, out int acc, out int toBol, out int toEol);
+            if (bol && toBol != -1)                                                        // ^
+                r = Header(dfa, state = toBol, out count, out acc, out toBol, out toEol);
+            if ((i == text.Length || text[i] == dfa[0]) && toEol != -1)                    // $
+                r = Header(dfa, state = toEol, out count, out acc, out toBol, out toEol);
+            if (acc != -1) { accept = acc; length = i - pos; }
             if (i == text.Length) break;
-            int c = text[i], next = -1, r = state + 4;
-            for (int k = 0; k < dfa[state + 3] && c >= dfa[r]; k++, r += 3)
-                if (c <= dfa[r + 1]) { next = dfa[r + 2]; break; }
+            int c = text[i], next = -1;
+            for (int k = 0; k < count; k++)
+            {
+                int lo = dfa[r++], hi;
+                if (lo < 0) { lo = -lo - 1; hi = lo; } else hi = dfa[r++];             // a single code unit
+                if (c < lo) break;
+                if (c <= hi) { next = state + dfa[r]; break; }
+                r++;
+            }
             if (next == -1) break;
             state = next;
             bol = c == dfa[0];
@@ -518,28 +568,54 @@ internal static class LuthorDfa
 **Python** (any table, given a sequence of code units)
 
 ```python
+def luthor_header(dfa, s):
+    """Decodes the header of the state at offset s:
+    (range count, accept, bol, eol, offset of the first range)."""
+    h, p = dfa[s], s + 1
+    if h >= 0:
+        count = h >> 4
+    else:                                   # the range count follows
+        count, p = dfa[p], p + 1
+    accept = bol = eol = -1
+    if h & 1:
+        accept, p = dfa[p], p + 1
+    if h & 2:
+        bol, p = s + dfa[p], p + 1
+    if h & 4:
+        eol, p = s + dfa[p], p + 1
+    return count, accept, bol, eol, p
+
+
 def luthor_match(dfa, units, pos=0, at_line_start=True):
     """Longest match at units[pos:]. units is a sequence of ints (code units):
     bytes for UTF-8 tables, [ord(c) for c in s] for UTF-32 tables.
     Returns (accept id or -1, length)."""
     state, accept, length, i, bol = 1, -1, 0, pos, at_line_start
     while True:
-        if bol and dfa[state + 1] != -1:                                        # ^
-            state = dfa[state + 1]
-        if (i == len(units) or units[i] == dfa[0]) and dfa[state + 2] != -1:    # $
-            state = dfa[state + 2]
-        if dfa[state] != -1:
-            accept, length = dfa[state], i - pos
+        count, acc, to_bol, to_eol, r = luthor_header(dfa, state)
+        if bol and to_bol != -1:                                                # ^
+            state = to_bol
+            count, acc, to_bol, to_eol, r = luthor_header(dfa, state)
+        if (i == len(units) or units[i] == dfa[0]) and to_eol != -1:            # $
+            state = to_eol
+            count, acc, to_bol, to_eol, r = luthor_header(dfa, state)
+        if acc != -1:
+            accept, length = acc, i - pos
         if i == len(units):
             break
-        c, nxt, r = units[i], -1, state + 4
-        for _ in range(dfa[state + 3]):
-            if c < dfa[r]:
+        c, nxt = units[i], -1
+        for _ in range(count):
+            lo, r = dfa[r], r + 1
+            if lo < 0:                          # a single code unit
+                lo = hi = -lo - 1
+            else:
+                hi, r = dfa[r], r + 1
+            if c < lo:
                 break
-            if c <= dfa[r + 1]:
-                nxt = dfa[r + 2]
+            if c <= hi:
+                nxt = state + dfa[r]
                 break
-            r += 3
+            r += 1
         if nxt == -1:
             break
         state, bol, i = nxt, c == dfa[0], i + 1
@@ -547,6 +623,20 @@ def luthor_match(dfa, units, pos=0, at_line_start=True):
 ```
 
 In Python, pass `text.encode("utf-8")` for a UTF-8 table (indexing `bytes` gives ints), or `[ord(c) for c in text]` for a UTF-32 table.
+
+#### Legacy format
+
+`luthor --legacy`, `luthor.py --legacy` and `Compiler.Compile(..., legacy: true)` write the format of Luthor 6 and earlier, for matchers written against it. Every state is `4 + 3n` ints, and every reference to a state is its absolute index in the array, with `-1` for "none":
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `+0` | `accept` | Accept id if the state accepts, else `-1` |
+| `+1` | `bol` | Index of the state reached through a `^` anchor, or `-1` |
+| `+2` | `eol` | Index of the state reached through a `$` anchor, or `-1` |
+| `+3` | `n` | Number of transition ranges |
+| `+4`… | `min, max, target` | `n` triples. Code units `min` through `max` (inclusive) go to the state at index `target` |
+
+`dfa[0]` is the newline code unit, as above. A matcher for it reads `dfa[state]`, `dfa[state + 1]`, `dfa[state + 2]` and `dfa[state + 3]` directly and moves to `target` instead of `state + jump`.
 
 #### The error rule
 

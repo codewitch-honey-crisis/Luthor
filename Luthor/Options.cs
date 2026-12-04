@@ -50,6 +50,8 @@ namespace Luthor
         public bool Vertical { get; set; } = false;
         [CmdArg(Description = "use the indicated DPI for graphs", ValueName = "dpi", ShortName = 'd')]
         public ushort Dpi { get; set; } = 300;
+        [CmdArg(Description = "emit the table in the legacy (Luthor 6 and earlier) format", ValueName = "legacy", ShortName = 'l')]
+        public bool Legacy { get; set; } = false;
 
 
     }

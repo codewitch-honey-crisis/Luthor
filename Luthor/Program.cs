@@ -90,21 +90,13 @@ static class Program
                 Graph.RenderToFile(dfa, options.Graph, new GraphOptions { Dpi = options.Dpi, Vertical = options.Vertical});
                 Console.Error.WriteLine($"The graph was written to {options.Graph}.");
             }
-            var array = Compiler.Compile(dfa, options!.Encoding==null?"UTF-8":options!.Encoding!.WebName!);
-            Console.Error.WriteLine($"The array has {array.Length} elements.");
-            int width = 8;
-            for (var i = 0; i < array.Length; i++)
+            var array = Compiler.Compile(dfa, options!.Encoding==null?"UTF-8":options!.Encoding!.WebName!, legacy: options.Legacy);
+            if (options.Legacy)
             {
-                var n = array[i];
-                if (width == 8 && n > 127)
-                {
-                    width = 16;
-                }
-                if (width == 16 && n > 32767)
-                {
-                    width = 32;
-                }
+                Console.Error.WriteLine("The legacy table format is in use.");
             }
+            Console.Error.WriteLine($"The array has {array.Length} elements.");
+            int width = Compiler.ElementWidth(array);
             Console.Error.WriteLine($"The array element width is {width} bits.");
             if (options.Template != null)
             {

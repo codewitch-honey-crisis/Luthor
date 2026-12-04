@@ -1,8 +1,26 @@
 // Turns a codepoint DFA into a code-unit DFA for a given encoding, minimizes it,
 // and flattens it into a single int[].
 //
-// Flat layout:
+// Flat layout (the default, "compact" format, Luthor 7 and later):
 //   dfa[0]            newline code unit in this encoding (used by ^ and $), -1 if none
+//   then per state, starting at offset 1 (the start state). s is the offset of the state's
+//   first element, and every jump is stored relative to it: target offset = s + delta.
+//     h               header. h >= 0: n = h >> 4 (n <= 7). h < 0: n is the next element.
+//                     Either way, h & 15 holds the flags:
+//                       1 accept follows, 2 bol follows, 4 eol follows,
+//                       8 compact ranges (see below)
+//     [n]             only when h < 0
+//     [accept]        rule index, when flag 1 is set; otherwise the state doesn't accept
+//     [bol]           delta of the state reached by the ^ edge, when flag 2 is set
+//     [eol]           delta of the state reached by the $ edge, when flag 4 is set
+//     n ranges        sorted by min, non-overlapping: min, max, delta
+//                     When flag 8 is set, a range of a single code unit c may instead be
+//                     stored as -(c + 1), delta (code units are never negative). Flag 8 is
+//                     only used on states with at most 8 ranges, so states with more ranges
+//                     always have fixed 3-element ranges and can be binary-searched.
+//
+// Legacy layout (Luthor 6 and earlier; Compile(..., legacy: true), luthor --legacy):
+//   dfa[0]            newline code unit, -1 if none
 //   then per state, starting at offset 1 (the start state):
 //     accept          rule index, or -1
 //     bol             offset of the state reached by the ^ edge, or -1
@@ -19,11 +37,23 @@ namespace Luthor;
 
 public static class Compiler
 {
-    public static int[] Compile(CodepointDfa cpDfa, string encoding = "UTF-8", bool minimize = true)
+    public static int[] Compile(CodepointDfa cpDfa, string encoding = "UTF-8", bool minimize = true, bool legacy = false)
     {
         var (states, newline) = Transform(cpDfa.States, encoding, cpDfa.ErrorId);
         if (minimize) states = Minimize(states);
-        return Flatten(states, newline);
+        return legacy ? FlattenLegacy(states, newline) : Flatten(states, newline);
+    }
+
+    /// <summary>The smallest signed element width, in bits (8, 16 or 32), that holds every element of <paramref name="table"/>.</summary>
+    public static int ElementWidth(int[] table)
+    {
+        int width = 8;
+        foreach (int n in table)
+        {
+            if (n > short.MaxValue || n < short.MinValue) return 32;
+            if (n > sbyte.MaxValue || n < sbyte.MinValue) width = 16;
+        }
+        return width;
     }
 
     // ---------------- encoding transform ----------------
@@ -336,7 +366,61 @@ public static class Compiler
     // ---------------- flatten ----------------
     internal const int Header = 1; // ints before the start state
 
+    // compact format
+    internal const int FlagAccept = 1, FlagBol = 2, FlagEol = 4, FlagCompact = 8, FlagMask = 15;
+    internal const int MaxInlineCount = 7;      // largest n that fits in the header itself
+    internal const int MaxCompactRanges = 8;    // states with more ranges keep fixed 3-element ranges
+
+    static bool IsCompact(DfaState st)
+    {
+        if (st.Moves.Count > MaxCompactRanges) return false;
+        foreach (var m in st.Moves) if (m.Lo == m.Hi) return true;
+        return false;
+    }
+
+    static int StateSize(DfaState st)
+    {
+        int n = st.Moves.Count, size = 1;
+        if (n > MaxInlineCount) size++;
+        if (st.Accept >= 0) size++;
+        if (st.Bol >= 0) size++;
+        if (st.Eol >= 0) size++;
+        bool compact = IsCompact(st);
+        foreach (var m in st.Moves) size += compact && m.Lo == m.Hi ? 2 : 3;
+        return size;
+    }
+
     private static int[] Flatten(List<DfaState> states, int newline)
+    {
+        // A state's size doesn't depend on where anything is, so the offsets can be laid out first.
+        var off = new int[states.Count];
+        int size = Header;
+        for (int s = 0; s < states.Count; s++) { off[s] = size; size += StateSize(states[s]); }
+        var dfa = new int[size];
+        dfa[0] = newline;
+        for (int s = 0; s < states.Count; s++)
+        {
+            var st = states[s]; int k = off[s], n = st.Moves.Count;
+            bool compact = IsCompact(st);
+            int flags = (st.Accept >= 0 ? FlagAccept : 0) | (st.Bol >= 0 ? FlagBol : 0) |
+                        (st.Eol >= 0 ? FlagEol : 0) | (compact ? FlagCompact : 0);
+            if (n <= MaxInlineCount) dfa[k++] = n << 4 | flags;
+            else { dfa[k++] = flags - 16; dfa[k++] = n; }   // -16..-1, and still (h & 15) == flags
+            if (st.Accept >= 0) dfa[k++] = st.Accept;
+            if (st.Bol >= 0) dfa[k++] = off[st.Bol] - off[s];
+            if (st.Eol >= 0) dfa[k++] = off[st.Eol] - off[s];
+            foreach (var (lo, hi, to) in st.Moves)
+            {
+                if (compact && lo == hi) dfa[k++] = -lo - 1;
+                else { dfa[k++] = lo; dfa[k++] = hi; }
+                dfa[k++] = off[to] - off[s];
+            }
+            if (k != (s + 1 < states.Count ? off[s + 1] : size)) throw new InvalidOperationException("state size mismatch");
+        }
+        return dfa;
+    }
+
+    private static int[] FlattenLegacy(List<DfaState> states, int newline)
     {
         var off = new int[states.Count];
         int size = Header;

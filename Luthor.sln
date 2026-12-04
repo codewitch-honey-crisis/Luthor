@@ -44,6 +44,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Templates", "Templates", "{
 		Templates\C_utf8.t = Templates\C_utf8.t
 	EndProjectSection
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Luthor.Tests", "Luthor.Tests\Luthor.Tests.csproj", "{EDA99284-BEE2-4F2D-853D-CAB9B8780165}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -114,6 +116,18 @@ Global
 		{17D897D4-16C5-DA47-2DC9-45EC3609C82A}.Release|x64.Build.0 = Release|Any CPU
 		{17D897D4-16C5-DA47-2DC9-45EC3609C82A}.Release|x86.ActiveCfg = Release|Any CPU
 		{17D897D4-16C5-DA47-2DC9-45EC3609C82A}.Release|x86.Build.0 = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|x64.Build.0 = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Debug|x86.Build.0 = Debug|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|Any CPU.Build.0 = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|x64.ActiveCfg = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|x64.Build.0 = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|x86.ActiveCfg = Release|Any CPU
+		{EDA99284-BEE2-4F2D-853D-CAB9B8780165}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

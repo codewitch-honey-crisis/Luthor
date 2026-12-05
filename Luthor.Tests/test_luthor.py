@@ -322,6 +322,89 @@ class Cli(unittest.TestCase):
         self.assertIn(luthor.__version__, err)
 
 
+def accepts(dfa, cp):
+    """Does a single-codepoint UTF-32 table accept exactly cp?"""
+    return match(dfa, [cp]) == (0, 1)
+
+
+def class_names():
+    return list(luthor._UNICODE_CLASSES) + list(luthor._UNICODE_UNIONS)
+
+
+class UnicodeCategories(unittest.TestCase):
+    """RE/flex's Unicode categories: \\p{Lu}, \\p{Letter}, [[:L&:]], \\pL, ... in Unicode mode."""
+
+    def test_every_class_matches_its_ranges(self):
+        for name in class_names():
+            want = luthor._unicode_class_ranges(name)
+            samples = {0, 0x41, 0x61, 0x30, 0x5F, 0x40, 0x20, 0x7F, 0x80, 0xFFFF, 0x10000, 0x10FFFF}
+            for lo, hi in want:
+                samples.update((lo - 1, lo, hi, hi + 1))
+            samples = [c for c in samples if 0 <= c <= 0x10FFFF and not 0xD800 <= c <= 0xDFFF]
+            p = table("\\p{%s}" % name, "UTF-32", unicode=True)
+            n = table("\\P{%s}" % name, "UTF-32", unicode=True)
+            b = table("[[:%s:]]" % name, "UTF-32", unicode=True)
+            for cp in samples:
+                w = any(lo <= cp <= hi for lo, hi in want)
+                self.assertEqual(accepts(p, cp), w, f"\\p{{{name}}} U+{cp:04X}")
+                self.assertEqual(accepts(n, cp), not w, f"\\P{{{name}}} U+{cp:04X}")
+                self.assertEqual(accepts(b, cp), w, f"[[:{name}:]] U+{cp:04X}")
+
+    @unittest.skipUnless(__import__("unicodedata").unidata_version == "15.1.0",
+                         "the tables are Unicode 15.1; this Python's unicodedata is another version")
+    def test_categories_agree_with_unicodedata(self):
+        import unicodedata
+        by_cat = {}
+        for cp in range(0x110000):
+            by_cat.setdefault(unicodedata.category(chr(cp)), []).append(cp)
+        for gc in ("Cc", "Cf", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No",
+                   "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp"):
+            self.assertEqual(luthor._unicode_class_ranges(gc), luthor._normalize((c, c) for c in by_cat[gc]), gc)
+
+    def test_spots(self):
+        spots = [
+            (r"\p{Lu}", 0x41, True), (r"\p{Lu}", 0x61, False), (r"\p{Lt}", 0x01C5, True),
+            (r"\p{L&}", 0x01C5, True), (r"[[:alpha:]]", 0x01C5, False),  # Alpha is Ll|Lu only
+            (r"\pL", 0x2EBF0, True), (r"\PL", 0x31, True), (r"\pN", 0x2167, True),
+            (r"\p{Decimal_Digit_Number}", 0x2167, False), (r"\p{Z}", 0x09, False), (r"\p{Space}", 0x09, True),
+            (r"\p{Other}", 0xE000, False), (r"\p{^Mn}", 0x0301, False), (r"[[:^Lu:]]", 0x41, False),
+            (r"[[:lu:]]", 0x41, True), (r"\p{CsIdentifierStart}", 0x40, True),
+            (r"\p{CsIdentifierPart}", 0x40, False), (r"\p{PythonIdentifierStart}", 0x2118, True),
+            (r"\p{L}", 0x0378, False), (r"(?u:\p{Lu})", 0xC0, True),
+        ]
+        for pattern, cp, want in spots:
+            unicode = not pattern.startswith("(?u")
+            self.assertEqual(accepts(table(pattern, "UTF-32", unicode=unicode), cp), want, f"{pattern} U+{cp:04X}")
+
+    def test_single_letter_form(self):
+        for enc in ("UTF-8", "UTF-16", "UTF-32"):
+            self.assertEqual(table(r"\pL+", enc, unicode=True), table(r"\p{L}+", enc, unicode=True), enc)
+
+    def test_errors(self):
+        for pattern, unicode, message in [
+            (r"\p{Lu}", False, "needs Unicode mode"), (r"[[:Letter:]]", False, "needs Unicode mode"),
+            (r"\pL", False, "needs Unicode mode"), (r"\p{Bogus}", True, "unknown class"),
+            (r"[[:Bogus:]]", True, "unknown class"), (r"\p{Cn}", True, "unknown class"),
+            (r"\pl", True, "expected {"), ("\\p", True, "expected {"),
+        ]:
+            with self.assertRaises(luthor.LuthorFormatError, msg=pattern) as cm:
+                table(pattern, unicode=unicode)
+            self.assertIn(message, str(cm.exception), pattern)
+
+    def test_same_tables_as_csharp(self):
+        """luthor.py and Luthor/UnicodeClasses.cs come from the same generator run."""
+        with open(os.path.join(ROOT, "Luthor", "UnicodeClasses.cs"), encoding="utf-8-sig") as f:
+            cs = f.read()
+        for name, flat in luthor._UNICODE_CLASSES.items():
+            m = re.search(r'\["%s"\] = new int\[\]\s*\{([^}]*)\}' % re.escape(name), cs)
+            self.assertIsNotNone(m, name)
+            self.assertEqual(tuple(int(v) for v in re.findall(r"\d+", m.group(1))), flat, name)
+        for name, parts in luthor._UNICODE_UNIONS.items():
+            m = re.search(r'\["%s"\] = new\[\] \{([^}]*)\}' % re.escape(name), cs)
+            self.assertIsNotNone(m, name)
+            self.assertEqual(tuple(re.findall(r'"([^"]*)"', m.group(1))), parts, name)
+
+
 class Readme(unittest.TestCase):
     """The Python matcher printed in the README reads the tables luthor.py writes."""
 

@@ -286,6 +286,108 @@ static class Program
         }
     }
 
+    // ------------------------------------------------------------------ Unicode classes
+    // The members of a Unicode-mode class, expanded straight from UnicodeClasses (independently of
+    // Builder's lookup), as a sorted list of inclusive ranges.
+    static List<(int Lo, int Hi)> Expected(string name)
+    {
+        var rs = new List<(int Lo, int Hi)>();
+        if (UnicodeClasses.Ranges.TryGetValue(name, out var flat))
+            for (int k = 0; k < flat.Length; k += 2) rs.Add((flat[k], flat[k + 1]));
+        else
+            foreach (var part in UnicodeClasses.Unions[name])
+            {
+                if (!part.StartsWith("U+")) { rs.AddRange(Expected(part)); continue; }
+                var ends = part.Split("..");
+                int lo = Convert.ToInt32(ends[0].Substring(2), 16);
+                rs.Add((lo, ends.Length > 1 ? Convert.ToInt32(ends[1].Substring(2), 16) : lo));
+            }
+        rs.Sort();
+        var merged = new List<(int Lo, int Hi)>();
+        foreach (var r in rs)
+            if (merged.Count > 0 && r.Lo <= merged[^1].Hi + 1) merged[^1] = (merged[^1].Lo, Math.Max(merged[^1].Hi, r.Hi));
+            else merged.Add(r);
+        return merged;
+    }
+
+    static bool In(List<(int Lo, int Hi)> rs, int cp) => rs.Any(r => cp >= r.Lo && cp <= r.Hi);
+
+    // does a single-codepoint UTF-32 table accept exactly cp?
+    static bool Accepts(int[] dfa, int cp)
+    {
+        var (acc, len) = Matcher.Match<int>(dfa, new[] { cp });
+        return acc == 0 && len == 1;
+    }
+
+    static void UnicodeCategories()
+    {
+        // every class, in all three spellings, against the edges of its ranges
+        foreach (var name in UnicodeClasses.Ranges.Keys.Concat(UnicodeClasses.Unions.Keys))
+        {
+            var want = Expected(name);
+            var samples = new SortedSet<int> { 0, 'A', 'a', '0', '_', '@', ' ', 0x7F, 0x80, 0xFFFF, 0x10000, 0x10FFFF };
+            foreach (var (lo, hi) in want) { samples.Add(lo); samples.Add(hi); samples.Add(lo - 1); samples.Add(hi + 1); }
+            samples.RemoveWhere(cp => cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF));
+            int[] p, n, b;
+            try
+            {
+                p = Table($@"\p{{{name}}}", "UTF-32", unicode: true);
+                n = Table($@"\P{{{name}}}", "UTF-32", unicode: true);
+                b = Table($"[[:{name}:]]", "UTF-32", unicode: true);
+            }
+            catch (Exception ex) { Check(false, $"\\p{{{name}}}: {ex.Message}"); continue; }
+            int bad = 0;
+            foreach (int cp in samples)
+            {
+                bool w = In(want, cp);
+                if (Accepts(p, cp) != w || Accepts(n, cp) == w || Accepts(b, cp) != w) bad++;
+            }
+            Check(bad == 0, $"\\p{{{name}}}: {bad} of {samples.Count} sample code points wrong");
+        }
+
+        // spot checks of the data, and RE/flex's quirks
+        (string Pattern, int Cp, bool Match)[] spots =
+        {
+            (@"\p{Lu}", 'A', true), (@"\p{Lu}", 'a', false), (@"\p{Ll}", 0xE9, true), (@"\p{Lo}", 0x65E5, true),
+            (@"\p{Lt}", 0x01C5, true), (@"\p{L&}", 0x01C5, true), (@"[[:alpha:]]", 0x01C5, false), // Alpha is Ll|Lu only
+            (@"\p{Letter}", 0x65E5, true), (@"\pL", 0x2EBF0, true), (@"\PL", '1', true), (@"\pN", 0x2167, true),
+            (@"\p{Nd}", 0x0663, true), (@"\p{Decimal_Digit_Number}", 0x2167, false), (@"\p{Sc}", 0x20AC, true),
+            (@"\p{Zs}", 0x3000, true), (@"\p{Z}", '\t', false), (@"\p{Space}", '\t', true), (@"\p{Pi}", 0xAB, true),
+            (@"\p{Other}", 0xE000, false), (@"\p{Cf}", 0xAD, true), (@"\p{Mn}", 0x0301, true), (@"\p{^Mn}", 0x0301, false),
+            (@"[[:^Lu:]]", 'A', false), (@"[[:lu:]]", 'A', true), (@"[[:L&:]x]", 'x', true),
+            (@"\p{CsIdentifierStart}", '@', true), (@"\p{CsIdentifierPart}", '@', false), (@"\p{JavaIdentifierStart}", '$', true),
+            (@"\p{PythonIdentifierStart}", 0x2118, true), (@"\p{UnicodeIdentifierPart}", 0x01, true),
+            (@"\p{Unicode}", 0x10FFFF, true), (@"\p{Non_ASCII_Unicode}", 'z', false), (@"\p{L}", 0x0378, false),
+            (@"(?u:\p{Lu})", 0xC0, true),
+        };
+        foreach (var (pattern, cp, match) in spots)
+        {
+            bool unicode = !pattern.StartsWith("(?u");
+            try { Equal(match, Accepts(Table(pattern, "UTF-32", unicode: unicode), cp), $"{pattern} on U+{cp:X4}"); }
+            catch (Exception ex) { Check(false, $"{pattern}: {ex.Message}"); }
+        }
+
+        // \pL is \p{L} in every encoding
+        foreach (var enc in new[] { "UTF-8", "UTF-16", "UTF-32" })
+            Seq(Table(@"\p{L}+", enc, unicode: true), Table(@"\pL+", enc, unicode: true), $@"\pL+ = \p{{L}}+ in {enc}");
+
+        // errors: Unicode categories need Unicode mode; unknown names stay unknown
+        (string Pattern, bool Unicode, string Message)[] errors =
+        {
+            (@"\p{Lu}", false, "needs Unicode mode"), (@"[[:Letter:]]", false, "needs Unicode mode"), (@"\pL", false, "needs Unicode mode"),
+            (@"\p{Bogus}", true, "unknown class"), (@"[[:Bogus:]]", true, "unknown class"), (@"\p{Cn}", true, "unknown class"),
+            (@"\pl", true, "expected {"), (@"\p", true, "expected {"),
+        };
+        foreach (var (pattern, unicode, message) in errors)
+        {
+            string? got = null;
+            try { Table(pattern, unicode: unicode); } catch (FormatException ex) { got = ex.Message; }
+            Check(got != null && got.Contains(message), $"{pattern}{(unicode ? " (unicode)" : "")}: expected an error containing \"{message}\", got {got ?? "no error"}");
+        }
+        // the POSIX names still work without Unicode mode
+        Equal(true, Accepts(Table(@"\p{Upper}", "UTF-32"), 'Q'), @"\p{Upper} without Unicode mode");
+    }
+
     static int Main()
     {
         GoldenTables();
@@ -293,6 +395,7 @@ static class Program
         Widths();
         Equivalence();
         GeneratorRuntime();
+        UnicodeCategories();
         Console.WriteLine($"{passed} checks passed, {failures} failed");
         return failures;
     }

@@ -64,7 +64,7 @@ luthor <rules-file|pattern> [--encoding <encoding>] [--no-error] [--unicode] [--
 |---|---|
 | `-e`, `--encoding <encoding>` | Encoding of the generated table (default UTF-8) |
 | `-n`, `--no-error` | Do not generate the [error rule](#the-error-rule) |
-| `-u`, `--unicode` | Use Unicode definitions for [character classes](#character-classes) |
+| `-u`, `--unicode` | Use Unicode definitions for [character classes](#character-classes), and allow Unicode categories such as `\p{L}` |
 | `-o`, `--output <output-file>` | Write the output to a file instead of the console |
 | `-t`, `--template <template-file>` | Wrap the table in a [template](#templates) |
 | `-g`, `--graph <graph-file>` | Also write a DFA graph; the extension picks the format (`.dot`, `.png`, `.svg`, ...). Needs Graphviz on the PATH for anything but `.dot` |
@@ -175,7 +175,7 @@ Add a `[Lexer]` attribute to change the defaults:
 partial class Lexer { }
 ```
 
-- **`Unicode`** (default `false`) switches the character classes to their Unicode definitions (see [Character classes](#character-classes)), the same as RE/flex's `%option unicode`. With it, `[[:alpha:]_][[:word:]]*` matches `café` and `Ωμέγα` as single identifiers.
+- **`Unicode`** (default `false`) switches the character classes to their Unicode definitions and turns on the Unicode categories such as `\p{L}` and `\p{Lu}` (see [Character classes](#character-classes)), the same as RE/flex's `%option unicode`. With it, `[[:alpha:]_][[:word:]]*` matches `café` and `Ωμέγα` as single identifiers.
 - **`ErrorRule`** (default `true`) adds the [error rule](#the-error-rule) as a constant named `ERROR`, after the last rule. Every unit of input then lands in some token. With `ErrorRule = false`, input no rule matches comes back one code unit at a time with symbol `-1`.
 
 The string and `TextReader` overloads always use a UTF-16 table, since .NET strings are UTF-16.
@@ -296,7 +296,7 @@ if|while|for|int|void
 - Each expression on its own line
 - Comments: `#text` or `#` alone. 
 - Accept IDs assigned by line order (0, 1, 2, ...)
-- Supports POSIX character classes such as `[[:digit:]]` and `[[:alpha:]]`, and the equivalent `\p{Digit}` and `\p{Alpha}`; see [Character classes](#character-classes)
+- Supports POSIX character classes such as `[[:digit:]]` and `[[:alpha:]]`, and the equivalent `\p{Digit}` and `\p{Alpha}`, plus Unicode categories such as `\p{L}` and `\p{Lu}` in Unicode mode; see [Character classes](#character-classes)
 - Lazy quantifiers: *?, +?, ??, {1,3}? (not quite POSIX due to DFA limitations)
 - Inline modifiers such as `(?i)` for case-insensitive matching; see [Inline modifiers](#inline-modifiers)
 
@@ -327,6 +327,44 @@ Character classes follow RE/flex. There are 14 named classes. Each can be writte
 - **Negation:** use `[[:^digit:]]`, `\P{Digit}`, `\p{^Digit}` or `[^[:digit:]]`.
 - **Combining:** classes can be mixed with other items in a bracket list, as in `[[:alpha:]_]` or `[\p{Upper}\p{Digit}]`.
 - **Outside brackets:** `[:alpha:]` on its own is an ordinary bracket list of the characters `:`, `a`, `l`, `p` and `h`, as in POSIX.
+
+#### Unicode categories
+
+In Unicode mode the Unicode general categories are available too, with the same names RE/flex uses. Like the classes above they can be written as `\p{Name}`, `\P{Name}`, `\p{^Name}` or `[[:Name:]]`, and a one-letter name can drop the braces (`\pL`, `\PN`). Using one outside Unicode mode is an error that says so.
+
+| Short name | Long name | Matches |
+|---|---|---|
+| `L` | `Letter` | any letter: `Lu`, `Ll`, `Lt`, `Lm`, `Lo` |
+| `L&` | | a cased letter: `Lu`, `Ll`, `Lt` |
+| `Lu`, `Ll`, `Lt`, `Lm`, `Lo` | `Uppercase_Letter`, `Lowercase_Letter`, `Titlecase_Letter`, `Modifier_Letter`, `Other_Letter` | |
+| `M` | `Mark` | `Mn`, `Mc`, `Me` |
+| `Mn`, `Mc`, `Me` | `Non_Spacing_Mark`, `Spacing_Combining_Mark`, `Enclosing_Mark` | |
+| `N` | `Number` | `Nd`, `Nl`, `No` |
+| `Nd`, `Nl`, `No` | `Decimal_Digit_Number`, `Letter_Number`, `Other_Number` | |
+| `P` | `Punctuation` | `Pc`, `Pd`, `Ps`, `Pe`, `Pi`, `Pf`, `Po` |
+| `Pc`, `Pd`, `Ps`, `Pe`, `Pi`, `Pf`, `Po` | `Connector_Punctuation`, `Dash_Punctuation`, `Open_Punctuation`, `Close_Punctuation`, `Initial_Punctuation`, `Final_Punctuation`, `Other_Punctuation` | |
+| `S` | `Symbol` | `Sm`, `Sc`, `Sk`, `So` |
+| `Sm`, `Sc`, `Sk`, `So` | `Math_Symbol`, `Currency_Symbol`, `Modifier_Symbol`, `Other_Symbol` | |
+| `Z` | `Separator` | `Zs`, `Zl`, `Zp` |
+| `Zs`, `Zl`, `Zp` | `Space_Separator`, `Line_Separator`, `Paragraph_Separator` | |
+| `C` | `Other` | `Cc` and `Cf` only, as in RE/flex: unassigned, private-use and surrogate code points aren't included |
+| `Cc`, `Cf` | `Control`, `Format` | |
+
+There are also these, again as RE/flex defines them:
+
+| Name | Matches |
+|---|---|
+| `Unicode` | U+0000–U+10FFFF except surrogates |
+| `Non_ASCII_Unicode` | U+0080–U+10FFFF except surrogates |
+| `UnicodeIdentifierStart`, `UnicodeIdentifierPart` | Unicode identifier characters |
+| `IdentifierIgnorable` | U+0000–U+0008, U+000E–U+001B, U+007F–U+009F |
+| `CsIdentifierStart`, `CsIdentifierPart` | C# identifier characters (`Start` includes `@`) |
+| `JavaIdentifierStart`, `JavaIdentifierPart` | Java identifier characters |
+| `PythonIdentifierStart`, `PythonIdentifierPart` | Python 3 identifier characters |
+
+For example, `\p{CsIdentifierStart}\p{CsIdentifierPart}*` matches C# identifiers and `[\p{L}_][\p{L}\p{Nd}_]*` matches identifiers in any script. The data is Unicode 15.1, the version RE/flex ships. RE/flex's script and block names (`\p{Greek}`, `\p{IsCyrillic}`, ...) aren't supported. Category names aren't Unicode-mode replacements for the POSIX names: `[[:alpha:]]` is still only `Ll` and `Lu`, so use `\p{L}` for every letter.
+
+The tables are generated by `tools/gen_unicode_classes.py` from the Unicode Character Database's `UnicodeData.txt`; run it with no options for a summary, or see the comment at its top to regenerate `Luthor/UnicodeClasses.cs` and the copies of the table in `luthor.py`.
 
 ### Inline modifiers
 

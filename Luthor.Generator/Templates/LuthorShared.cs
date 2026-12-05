@@ -44,7 +44,8 @@ namespace Luthor
         public bool ErrorRule { get; set; } = true;
 
         /// <summary>
-        /// When set, also supports unicode characters in character classes, e.g. <c>[[:L:]]</c> for letters, <c>[[:Lu:]]</c> for uppercase letters, etc.
+        /// When set, character classes use their Unicode definitions, and the Unicode categories are available,
+        /// e.g. <c>\p{L}</c> or <c>[[:L:]]</c> for letters, <c>\p{Lu}</c> for uppercase letters, etc.
         /// </summary>
         public bool Unicode { get; set; } = false;
     }

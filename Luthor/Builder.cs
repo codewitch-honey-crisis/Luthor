@@ -6,6 +6,8 @@
 // Syntax: literals, escapes (\n \r \t \f \v \0 \xHH \x{H..} \uHHHH \d \D \w \W \s \S),
 // '.', [...] / [^...], POSIX classes inside brackets ([[:alpha:]], negated [[:^alpha:]]),
 // \p{Name} / \P{Name} / \p{^Name} with the same class names (Alpha, XDigit, ...),
+// and in Unicode mode the Unicode categories as RE/flex has them: \p{L}, \p{Lu}, \p{Letter},
+// \p{Uppercase_Letter}, \p{L&}, \p{CsIdentifierStart}, ... (also [[:Lu:]] and \pL),
 // ( ), |, *, +, ?, {n}, {n,}, {n,m}, lazy forms of all quantifiers,
 // and the anchors ^ (line start) and $ (line end, i.e. before '\n' or end of input).
 // Literal text: \Q...\E always, and "..." in (?q) mode.
@@ -100,7 +102,7 @@ namespace Luthor
             internal static readonly (int, int)[] Space = { ('\t', '\r'), (' ', ' ') };
 
             // The 14 POSIX classes as RE/flex defines them (lib/posix.cpp): ASCII definitions.
-            // In Unicode mode, UnicodeClasses.Ranges overrides all but Blank and XDigit.
+            // In Unicode mode, the UnicodeClasses tables override all but Blank and XDigit.
             internal static readonly Dictionary<string, (int, int)[]> Posix = new()
             {
                 ["ASCII"] = new (int, int)[] { (0, 0x7F) },
@@ -132,17 +134,48 @@ namespace Luthor
         // %option unicode). Otherwise they are ASCII. (?u) / (?-u) change it inside a pattern.
         private Builder(bool unicode) => defaultMode = unicode ? Mode.Unicode : Mode.None;
 
-        // ranges of a canonical class name ("Alpha", "XDigit", ...), or null if there is none
+        // ranges of a canonical class name ("Alpha", "XDigit", "Lu", ...), or null if there is none
         List<(int, int)>? ClassRanges(string name)
         {
-            if (Has(Mode.Unicode) && UnicodeClasses.Ranges.TryGetValue(name, out var flat))
+            if (Has(Mode.Unicode))
+            {
+                var u = UnicodeClassRanges(name);
+                if (u != null) return u;
+            }
+            return Ranges.Posix.TryGetValue(name, out var ascii) ? ascii.ToList() : null;
+        }
+
+        // ranges of a Unicode-mode class: a table in UnicodeClasses.Ranges, or a union of tables and
+        // literal code points ("U+0040", "U+1369..U+1371") in UnicodeClasses.Unions; null if neither
+        static List<(int, int)>? UnicodeClassRanges(string name)
+        {
+            if (UnicodeClasses.Ranges.TryGetValue(name, out var flat))
             {
                 var list = new List<(int, int)>(flat.Length / 2);
                 for (int k = 0; k < flat.Length; k += 2) list.Add((flat[k], flat[k + 1]));
                 return list;
             }
-            return Ranges.Posix.TryGetValue(name, out var ascii) ? ascii.ToList() : null;
+            if (!UnicodeClasses.Unions.TryGetValue(name, out var parts)) return null;
+            var all = new List<(int, int)>();
+            foreach (var part in parts)
+            {
+                if (part.StartsWith("U+", StringComparison.Ordinal))
+                {
+                    int dots = part.IndexOf("..", StringComparison.Ordinal);
+                    int lo = Convert.ToInt32(dots < 0 ? part.Substring(2) : part.Substring(2, dots - 2), 16);
+                    int hi = dots < 0 ? lo : Convert.ToInt32(part.Substring(dots + 4), 16);
+                    all.Add((lo, hi));
+                }
+                else all.AddRange(UnicodeClassRanges(part)!);
+            }
+            return Ranges.Normalize(all);
         }
+
+        // the error for a class name ClassRanges doesn't know; names that exist only in Unicode mode say so
+        FormatException UnknownClass(string what, string name, int at) =>
+            !Has(Mode.Unicode) && UnicodeClassRanges(name) != null
+                ? new FormatException($"{what} at {at} is a Unicode class: it needs Unicode mode (-u, Unicode = true or (?u))")
+                : new FormatException($"unknown class {what} at {at}");
 
         private readonly List<Leaf> Leaves = new();
         private readonly Dictionary<int, List<Pos>> Follow = new();     // leaf id -> followpos
@@ -583,16 +616,24 @@ namespace Luthor
                 case 'P':
                     {
                         // \p{Name}, \P{Name} = complement, \p{^Name} = complement (RE/flex syntax).
-                        // Name is matched exactly: Alpha, XDigit, ASCII, ...
+                        // Name is matched exactly: Alpha, XDigit, ASCII, Lu, Letter, L&, ...
+                        // \pX with a single letter X is \p{X} (\pL, \PN).
                         int at = i - 2;
-                        if (i >= re.Length || re[i] != '{') throw new FormatException($"expected {{ after \\{c} at {at}");
-                        int e = re.IndexOf('}', i);
-                        if (e < 0) throw new FormatException($"missing }} in \\{c}{{...}} at {at}");
-                        string name = re.Substring(i + 1, e - i - 1);
-                        i = e + 1;
+                        if (i >= re.Length) throw new FormatException($"expected {{ after \\{c} at {at}");
+                        string name;
+                        if (re[i] == '{')
+                        {
+                            int e = re.IndexOf('}', i);
+                            if (e < 0) throw new FormatException($"missing }} in \\{c}{{...}} at {at}");
+                            name = re.Substring(i + 1, e - i - 1);
+                            i = e + 1;
+                        }
+                        else if (re[i] >= 'A' && re[i] <= 'Z') name = re[i++].ToString();
+                        else throw new FormatException($"expected {{ after \\{c} at {at}");
+                        string written = name;
                         bool neg = c == 'P';
                         if (name.StartsWith("^", StringComparison.Ordinal)) { neg = !neg; name = name.Substring(1); }
-                        var set = ClassRanges(name) ?? throw new FormatException($"unknown class \\{c}{{{name}}} at {at}");
+                        var set = ClassRanges(name) ?? throw UnknownClass($"\\{c}{{{written}}}", name, at);
                         isClass = true;
                         return neg ? Ranges.Complement(set) : set;
                     }
@@ -669,7 +710,7 @@ namespace Luthor
             string name = written.Length > 1 ? char.ToUpperInvariant(written[0]) + written.Substring(1) : written;
             if (name == "Xdigit") name = "XDigit";
             else if (name == "Ascii") name = "ASCII";
-            var ranges = ClassRanges(name) ?? throw new FormatException($"unknown POSIX class [:{written}:] at {start}");
+            var ranges = ClassRanges(name) ?? throw UnknownClass($"[:{written}:]", name, start);
             return neg ? Ranges.Complement(ranges) : ranges;
         }
 
